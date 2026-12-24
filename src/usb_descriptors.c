@@ -59,9 +59,9 @@ tusb_desc_device_t const desc_device =
     .bLength                = sizeof(tusb_desc_device_t),
     .bDescriptorType        = TUSB_DESC_DEVICE,
     .bcdUSB                 = USB_BCD,
-    .bDeviceClass           = 0x00,
-    .bDeviceSubClass        = 0x00,
-    .bDeviceProtocol        = 0x00,
+    .bDeviceClass           = TUSB_CLASS_MISC,
+    .bDeviceSubClass        = MISC_SUBCLASS_COMMON,
+    .bDeviceProtocol        = MISC_PROTOCOL_IAD,
     .bMaxPacketSize0        = CFG_TUD_ENDPOINT0_SIZE,
 
     .idVendor               = USB_VID,
@@ -152,13 +152,18 @@ enum
 {
     ITF_NUM_HID_0 = 0,
     ITF_NUM_HID_1,
+    ITF_NUM_CDC,
+    ITF_NUM_CDC_DATA,
     ITF_NUM_TOTAL
 };
 
-#define EPNUM_HID_0   0x81
-#define EPNUM_HID_1   0x82
+#define EPNUM_HID_0     0x81
+#define EPNUM_HID_1     0x82
+#define EPNUM_CDC_NOTIF 0x83
+#define EPNUM_CDC_OUT   0x04
+#define EPNUM_CDC_IN    0x84
 
-#define DYNAMIC_CONFIG_BUF_SIZE (TUD_CONFIG_DESC_LEN + MAX_BLE_DEVICES * TUD_HID_DESC_LEN)
+#define DYNAMIC_CONFIG_BUF_SIZE (TUD_CONFIG_DESC_LEN + MAX_BLE_DEVICES * TUD_HID_DESC_LEN + TUD_CDC_DESC_LEN)
 static uint8_t desc_configuration[DYNAMIC_CONFIG_BUF_SIZE] __attribute__((aligned(4)));
 
 uint8_t const * tud_descriptor_configuration_cb(uint8_t index)
@@ -222,6 +227,13 @@ uint8_t const * tud_descriptor_configuration_cb(uint8_t index)
         ep_desc->bInterval = 1;
         p_desc += sizeof(tusb_desc_endpoint_t);
     }
+
+    // 3. Append CDC ACM debug console descriptor
+    static uint8_t const cdc_desc[] = {
+        TUD_CDC_DESCRIPTOR(ITF_NUM_CDC, 0, EPNUM_CDC_NOTIF, 8, EPNUM_CDC_OUT, EPNUM_CDC_IN, CFG_TUD_CDC_EP_BUFSIZE)
+    };
+    memcpy(p_desc, cdc_desc, sizeof(cdc_desc));
+    p_desc += sizeof(cdc_desc);
 
     config_desc->wTotalLength = tu_htole16((uint16_t)(p_desc - desc_configuration));
     TU_ASSERT(p_desc <= desc_end, NULL);

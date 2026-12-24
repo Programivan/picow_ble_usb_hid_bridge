@@ -37,12 +37,15 @@
 // GLOBAL VARIABLES
 //--------------------------------------------------------------------+
 volatile bool g_usb_reinit_request = false; // Flag set by Core 1 when a slot connects with a HID descriptor
+volatile bool g_ble_cmd_status = false;     // Flag set by Core 0 CDC command 's'
+volatile bool g_ble_cmd_clear_bonds = false;// Flag set by Core 0 CDC command 'c'
 
 //--------------------------------------------------------------------+
 // FUNCTION PROTOTYPES
 //--------------------------------------------------------------------+
 void usb_dev_main(void);
 void hid_task(void);
+void cdc_log_task(void);
 bool send_hid_report_for_slot(uint8_t slot);
 
 extern void ble_host_main(void);
@@ -139,6 +142,7 @@ void usb_dev_main(void)
 
         tud_task();
         hid_task();
+        cdc_log_task();
     }
 }
 
@@ -232,4 +236,41 @@ void tud_hid_set_report_cb(uint8_t instance, uint8_t report_id, hid_report_type_
     (void) report_type;
     (void) buffer;
     (void) bufsize;
+}
+
+//--------------------------------------------------------------------+
+// USB CDC DEBUG CONSOLE (zero-wiring live logs + 's' status / 'c' clear bonds)
+//--------------------------------------------------------------------+
+void cdc_log_task(void)
+{
+    static bool was_connected = false;
+    static uint8_t tx_buf[64];
+
+    bool connected = tud_cdc_connected();
+    if (connected && !was_connected) {
+        g_ble_cmd_status = true;
+    }
+    was_connected = connected;
+
+    // Handle single-character commands from serial terminal
+    while (tud_cdc_available()) {
+        int ch = tud_cdc_read_char();
+        if (ch == 's' || ch == 'S') {
+            g_ble_cmd_status = true;
+        } else if (ch == 'c' || ch == 'C') {
+            g_ble_cmd_clear_bonds = true;
+        }
+    }
+
+    if (!connected) return;
+
+    uint32_t avail = tud_cdc_write_available();
+    if (avail == 0) return;
+
+    uint16_t max_len = (avail > sizeof(tx_buf)) ? sizeof(tx_buf) : (uint16_t)avail;
+    uint16_t n = CMN_LogReadChunk(tx_buf, max_len);
+    if (n > 0) {
+        tud_cdc_write(tx_buf, n);
+        tud_cdc_write_flush();
+    }
 }

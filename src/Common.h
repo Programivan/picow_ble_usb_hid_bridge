@@ -13,14 +13,16 @@
 #include "Type.h"
 
 // [Logging]
-// Both cores share a single serial console, so every message is tagged with the
-// subsystem that emitted it. USB tracing is chatty and only useful when
-// debugging enumeration, so it is compiled out unless CMake enables it.
-#define SYS_LOG(...) printf("[SYS] " __VA_ARGS__)
-#define BLE_LOG(...) printf("[BLE] " __VA_ARGS__)
+// Both cores write into a spinlock-protected ring buffer; Core 0 drains it to
+// both UART0 and the USB CDC debug COM port (so logs work with zero extra wiring).
+void CMN_LogPrintf(const char *fmt, ...);
+uint16_t CMN_LogReadChunk(uint8_t *dst, uint16_t max_len);
+
+#define SYS_LOG(...) CMN_LogPrintf("[SYS] " __VA_ARGS__)
+#define BLE_LOG(...) CMN_LogPrintf("[BLE] " __VA_ARGS__)
 
 #ifdef ENABLE_USB_LOGGING
-#define USB_LOG(...) printf("[USB] " __VA_ARGS__)
+#define USB_LOG(...) CMN_LogPrintf("[USB] " __VA_ARGS__)
 #else
 #define USB_LOG(...) ((void)0)
 #endif

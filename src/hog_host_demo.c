@@ -140,6 +140,11 @@ static const btstack_tlv_t *btstack_tlv_singleton_impl;
 static void *btstack_tlv_singleton_context;
 
 extern volatile bool g_usb_reinit_request;
+extern volatile bool g_ble_cmd_status;
+extern volatile bool g_ble_cmd_clear_bonds;
+
+static uint32_t dbg_adv_total = 0;
+static uint32_t dbg_adv_hid = 0;
 
 //--------------------------------------------------------------------+
 // FUNCTION PROTOTYPES
@@ -522,6 +527,7 @@ static void packet_handler(uint8_t packet_type, uint16_t channel, uint8_t *packe
 
         case GAP_EVENT_ADVERTISING_REPORT:
         {
+            dbg_adv_total++;
             if (connecting_slot >= 0 || any_slot_handshaking() || !has_free_slot()) break;
 
             uint8_t adv_event_type = gap_event_advertising_report_get_advertising_event_type(packet);
@@ -532,6 +538,7 @@ static void packet_handler(uint8_t packet_type, uint16_t channel, uint8_t *packe
             bd_addr_type_t raw_addr_type = gap_event_advertising_report_get_address_type(packet);
             bd_addr_type_t adv_addr_type = (bd_addr_type_t)(raw_addr_type & 1);
             bool has_hid_service = adv_event_contains_hid_service(packet);
+            if (has_hid_service) dbg_adv_hid++;
 
             // Ignore devices already connected in any slot
             if (find_active_slot_by_addr(adv_addr) >= 0) break;
@@ -549,8 +556,8 @@ static void packet_handler(uint8_t packet_type, uint16_t channel, uint8_t *packe
             int bonded_slot = find_bonded_slot_by_addr(adv_addr);
             if (bonded_slot >= 0) {
                 if (!slots[bonded_slot].active) {
-                    BLE_LOG("Found bonded slot %d device %s directly, connecting...\n",
-                            bonded_slot, bd_addr_to_str(adv_addr));
+                    BLE_LOG("Found bonded slot %d device %s (evt=%u), connecting...\n",
+                            bonded_slot, bd_addr_to_str(adv_addr), adv_event_type);
                     start_connect_slot(bonded_slot, adv_addr, adv_addr_type);
                 }
                 break;
@@ -560,9 +567,17 @@ static void packet_handler(uint8_t packet_type, uint16_t channel, uint8_t *packe
             if (has_hid_service) {
                 int free_slot = find_free_unbonded_slot();
                 if (free_slot >= 0) {
-                    BLE_LOG("Found new HID device %s (type %u) -> slot %d\n",
-                            bd_addr_to_str(adv_addr), adv_addr_type, free_slot);
+                    BLE_LOG("Found new HID device %s (type=%u evt=%u) -> slot %d\n",
+                            bd_addr_to_str(adv_addr), adv_addr_type, adv_event_type, free_slot);
                     start_connect_slot(free_slot, adv_addr, adv_addr_type);
+                } else {
+                    static uint32_t last_full_log_ms = 0;
+                    uint32_t now = btstack_run_loop_get_time_ms();
+                    if (now - last_full_log_ms > 2000) {
+                        last_full_log_ms = now;
+                        BLE_LOG("HID adv %s (type=%u evt=%u) ignored: all free slots are bonded (send 'c' or hold GP15 to clear)\n",
+                                bd_addr_to_str(adv_addr), adv_addr_type, adv_event_type);
+                    }
                 }
             }
             break;
@@ -868,9 +883,13 @@ static void update_scanning(void)
         return;
     }
 
-    stop_scanning();
+    if (is_scanning) {
+        return;
+    }
+
     BLE_LOG("Scanning for LE HID devices (%d/%d slots ready)...\n", count_ready_slots(), MAX_BLE_DEVICES);
 
+    btstack_run_loop_remove_timer(&scan_connect_timer);
     btstack_run_loop_set_timer(&scan_connect_timer, SCAN_TIMEOUT_MS);
     btstack_run_loop_set_timer_handler(&scan_connect_timer, &hog_scan_timeout);
     btstack_run_loop_add_timer(&scan_connect_timer);
@@ -905,14 +924,26 @@ static void start_connect_slot(int slot, const bd_addr_t addr, bd_addr_type_t ad
     btstack_run_loop_set_timer_handler(&scan_connect_timer, &hog_connection_timeout);
     btstack_run_loop_add_timer(&scan_connect_timer);
 
-    gap_connect(slots[slot].target.addr, slots[slot].target.addr_type);
+    uint8_t err = gap_connect(slots[slot].target.addr, slots[slot].target.addr_type);
+    BLE_LOG("Slot %d gap_connect() -> 0x%02x\n", slot, err);
+    if (err != ERROR_CODE_SUCCESS) {
+        btstack_run_loop_remove_timer(&scan_connect_timer);
+        connecting_slot = -1;
+        reset_slot(slot);
+        schedule_reconnect_check();
+    }
 }
 
 static void hog_scan_timeout(btstack_timer_source_t *ts)
 {
     UNUSED(ts);
     if (connecting_slot >= 0 || any_slot_handshaking() || !has_free_slot()) return;
-    update_scanning();
+    if (!is_scanning) {
+        update_scanning();
+    } else {
+        btstack_run_loop_set_timer(&scan_connect_timer, SCAN_TIMEOUT_MS);
+        btstack_run_loop_add_timer(&scan_connect_timer);
+    }
 }
 
 static void hog_connection_timeout(btstack_timer_source_t *ts)
@@ -1147,12 +1178,40 @@ static void hid_handle_input_report(int slot, uint8_t service_index, uint8_t rep
 //--------------------------------------------------------------------+
 // LED STATUS & OPTIONAL BOND-RESET BUTTON (GP15 -> GND)
 //--------------------------------------------------------------------+
+static void print_ble_status(void)
+{
+    BLE_LOG("--- STATUS: scan=%d conn_slot=%d adv_total=%" PRIu32 " adv_hid=%" PRIu32 " ---\n",
+            is_scanning ? 1 : 0, connecting_slot, dbg_adv_total, dbg_adv_hid);
+    for (int i = 0; i < MAX_BLE_DEVICES; i++) {
+        BLE_LOG("Slot %d: act=%d st=%d h=0x%04x cid=%u desc=%u bond=%d(%s,t=%u)\n",
+                i,
+                slots[i].active ? 1 : 0,
+                (int)slots[i].state,
+                slots[i].con_handle,
+                slots[i].hids_cid,
+                slots[i].desc_len,
+                bonded_devices[i].valid ? 1 : 0,
+                bonded_devices[i].valid ? bd_addr_to_str(bonded_devices[i].addr) : "-",
+                bonded_devices[i].valid ? bonded_devices[i].addr_type : 0);
+    }
+    BLE_LOG("Commands: 's'=status, 'c'=clear all bonds\n");
+}
+
 static void led_timer_handler(btstack_timer_source_t *ts)
 {
     static bool led_state = false;
     static uint8_t tick_count = 0;
     static uint8_t btn_hold_ticks = 0;
     static bool btn_fired = false;
+
+    if (g_ble_cmd_clear_bonds) {
+        g_ble_cmd_clear_bonds = false;
+        clear_all_bonds();
+    }
+    if (g_ble_cmd_status) {
+        g_ble_cmd_status = false;
+        print_ble_status();
+    }
 
     // Poll optional GP15 bond-reset button (active LOW)
     if (!gpio_get(BOND_RESET_GPIO)) {
