@@ -36,38 +36,46 @@
 //--------------------------------------------------------------------+
 // GLOBAL VARIABLES
 //--------------------------------------------------------------------+
-volatile bool g_usb_reinit_request = false; // Flag to request USB re-initialization when BLE HID connection is established
+volatile bool g_usb_reinit_request = false; // Flag set by Core 1 when a slot connects with a HID descriptor
 
 //--------------------------------------------------------------------+
 // FUNCTION PROTOTYPES
 //--------------------------------------------------------------------+
 void usb_dev_main(void);
 void hid_task(void);
-bool send_hid_report(void);
+bool send_hid_report_for_slot(uint8_t slot);
 
 extern void ble_host_main(void);
+extern bool usb_desc_snapshot_from_ble(void);
+
+static void clear_all_hid_queues(void)
+{
+    for (uint8_t slot = 0; slot < MAX_BLE_DEVICES; slot++) {
+        CMN_ClearQueue(CMN_QUE_KIND_HID_RPT_0 + slot);
+    }
+}
 
 /*------------- MAIN -------------*/
 int main(void)
 {
-    board_init();  
+    board_init();
 
     // init device stack on configured roothub port
     tud_init(BOARD_TUD_RHPORT);
 
     if (board_init_after_tusb) {
         board_init_after_tusb();
-    }      
-    
+    }
+
     stdio_init_all();
     CMN_Init();
 
-    SYS_LOG("BLE to USB HID bridge starting\n");
+    SYS_LOG("Dual BLE to USB HID bridge starting (%d slots)\n", MAX_BLE_DEVICES);
 
     // Initialize to lock out CPU Core 0 when btstack writes to flash memory on CPU Core 1
     flash_safe_execute_core_init();
 
-    SYS_LOG("Launching the BLE host on Core 1\n");
+    SYS_LOG("Launching the dual BLE host on Core 1\n");
     multicore_launch_core1(ble_host_main);
 
     usb_dev_main();
@@ -76,10 +84,8 @@ int main(void)
 }
 
 //--------------------------------------------------------------------+
-// Main loop for the USB device (runs on Core0).
+// Main loop for the USB device (runs on Core 0).
 //--------------------------------------------------------------------+
-// This function loops indefinitely, handling USB events and HID tasks.
-// It also handles USB re-initialization requests from Core1.
 void usb_dev_main(void)
 {
     SYS_LOG("Entering the USB device main loop on Core 0\n");
@@ -87,7 +93,6 @@ void usb_dev_main(void)
     while (1)
     {
 #ifdef ENABLE_HEARTBEAT_LOGS
-        // Periodic proof that Core 0 is still servicing its main loop.
         static uint32_t last_heartbeat = 0;
         if (board_millis() - last_heartbeat >= HEARTBEAT_INTERVAL) {
             last_heartbeat = board_millis();
@@ -95,7 +100,6 @@ void usb_dev_main(void)
         }
 #endif
 
-        // Handle USB re-initialization request from Core1 (BLE host) without blocking
         static enum {
             USB_REINIT_IDLE = 0,
             USB_REINIT_WAIT_STABILIZATION
@@ -105,14 +109,20 @@ void usb_dev_main(void)
         if (g_usb_reinit_request) {
             g_usb_reinit_request = false;
             USB_LOG("Re-initialization requested by the BLE host\n");
+
             if (usb_reinit_state == USB_REINIT_IDLE) {
-                if (tud_mounted()) {
-                    tud_disconnect(); // Disconnect the USB device
-                    usb_reinit_start_ms = board_millis();
-                    usb_reinit_state = USB_REINIT_WAIT_STABILIZATION;
+                bool desc_changed = usb_desc_snapshot_from_ble();
+                if (desc_changed) {
+                    if (tud_mounted()) {
+                        tud_disconnect();
+                        usb_reinit_start_ms = board_millis();
+                        usb_reinit_state = USB_REINIT_WAIT_STABILIZATION;
+                    } else {
+                        clear_all_hid_queues();
+                        tud_connect();
+                    }
                 } else {
-                    CMN_ClearQueue(CMN_QUE_KIND_HID_RPT);
-                    tud_connect();
+                    USB_LOG("Descriptors unchanged, skipping USB re-enumeration\n");
                 }
             }
         }
@@ -120,98 +130,82 @@ void usb_dev_main(void)
         if (usb_reinit_state == USB_REINIT_WAIT_STABILIZATION) {
             if (board_millis() - usb_reinit_start_ms >= USB_REINIT_STABILIZATION_DELAY) {
                 usb_reinit_state = USB_REINIT_IDLE;
-                // Clear any pending HID reports from the queue before reconnecting.
-                CMN_ClearQueue(CMN_QUE_KIND_HID_RPT);
+                // Snapshot again in case the second device also finished during the delay
+                (void)usb_desc_snapshot_from_ble();
+                clear_all_hid_queues();
                 tud_connect();
             }
         }
 
-        tud_task();          // Run TinyUSB device task
-        hid_task();          // Run HID report sending task
+        tud_task();
+        hid_task();
     }
 }
 
 //--------------------------------------------------------------------+
 // Device callbacks
 //--------------------------------------------------------------------+
-
-// Invoked when device is mounted
 void tud_mount_cb(void)
 {
     USB_LOG("Device mounted\n");
 }
 
-// Invoked when device is unmounted
 void tud_umount_cb(void)
 {
     USB_LOG("Device unmounted\n");
 }
 
-// Invoked when usb bus is suspended
-// remote_wakeup_en : if host allow us  to perform remote wakeup
-// Within 7ms, device must draw an average of current less than 2.5 mA from bus
 void tud_suspend_cb(bool remote_wakeup_en)
 {
     USB_LOG("Bus suspended (remote wakeup %s)\n", remote_wakeup_en ? "allowed" : "denied");
     (void) remote_wakeup_en;
 }
 
-// Invoked when usb bus is resumed
 void tud_resume_cb(void)
 {
     USB_LOG("Bus resumed\n");
 }
 
 //--------------------------------------------------------------------+
-// USB HID
+// USB HID (per-slot composite interfaces)
 //--------------------------------------------------------------------+
-
-// Dequeue and send one HID report from the queue to the USB host.
-// return true if a report was successfully sent, false otherwise.
-bool send_hid_report(void)
+bool send_hid_report_for_slot(uint8_t slot)
 {
-    static ST_HID_RPT stHidRpt; // Change local variable to static to use static memory (data area) instead of stack, preventing stack overflow.
+    static ST_HID_RPT stHidRpt;
     bool bRet = false;
+    ULONG que_kind = CMN_QUE_KIND_HID_RPT_0 + slot;
 
-    // Peek at the next report in the queue without removing it yet
-    if (CMN_PeekQueue(CMN_QUE_KIND_HID_RPT, &stHidRpt)) {
-        // If the host is suspended, wake it up and exit.
-        // The report will be sent on a subsequent call after the host resumes.
-        if ( tud_suspended()) {
+    if (CMN_PeekQueue(que_kind, &stHidRpt)) {
+        if (tud_suspended()) {
             tud_remote_wakeup();
             return bRet;
-        }                 
-        // If the HID interface is ready, try to send the report
-        if (tud_hid_ready()) {
-            // Try to send the report.
-            // The report ID, if the device uses any, is already the first byte of
-            // stHidRpt.report. Passing 0 here tells TinyUSB to send the buffer
-            // verbatim; passing a non-zero ID would prepend a second one and shift
-            // every following byte.
-            if (tud_hid_report(0, stHidRpt.report, stHidRpt.report_len)) {
-                USB_LOG("HID report sent (%u bytes)\n", stHidRpt.report_len);
-                // If sent successfully, remove the report from the queue
-                CMN_AdvanceQueue(CMN_QUE_KIND_HID_RPT);
+        }
+        if (stHidRpt.report_len == 0 || stHidRpt.report_len > CFG_TUD_HID_EP_BUFSIZE) {
+            USB_LOG("Slot %u dropping invalid report len (%u)\n", slot, stHidRpt.report_len);
+            CMN_AdvanceQueue(que_kind);
+            return bRet;
+        }
+        if (tud_hid_n_ready(slot)) {
+            // The report ID, if the BLE device uses one, is already byte 0 of stHidRpt.report.
+            // Passing report_id=0 tells TinyUSB to send the buffer verbatim.
+            if (tud_hid_n_report(slot, 0, stHidRpt.report, stHidRpt.report_len)) {
+                USB_LOG("Slot %u HID report sent (%u bytes)\n", slot, stHidRpt.report_len);
+                CMN_AdvanceQueue(que_kind);
                 bRet = true;
-            }  
+            }
         }
     }
- 
+
     return bRet;
 }
 
-//--------------------------------------------------------------------+
-// HID TASK
-//--------------------------------------------------------------------+
 void hid_task(void)
 {
-    // Dequeue and send one HID report.
-    (void)send_hid_report();
+    for (uint8_t slot = 0; slot < MAX_BLE_DEVICES; slot++) {
+        (void)send_hid_report_for_slot(slot);
+    }
 }
 
-// Invoked when sent REPORT successfully to host
-// Application can use this to send the next report
-// Note: For composite reports, report[0] is report ID
 void tud_hid_report_complete_cb(uint8_t instance, uint8_t const* report, uint16_t len)
 {
     (void) instance;
@@ -219,12 +213,8 @@ void tud_hid_report_complete_cb(uint8_t instance, uint8_t const* report, uint16_
     (void) report;
 }
 
-// Invoked when received GET_REPORT control request
-// Application must fill buffer report's content and return its length.
-// Return zero will cause the stack to STALL request
 uint16_t tud_hid_get_report_cb(uint8_t instance, uint8_t report_id, hid_report_type_t report_type, uint8_t* buffer, uint16_t reqlen)
 {
-    // TODO not Implemented
     (void) instance;
     (void) report_id;
     (void) report_type;
@@ -234,11 +224,9 @@ uint16_t tud_hid_get_report_cb(uint8_t instance, uint8_t report_id, hid_report_t
     return 0;
 }
 
-// Invoked when received SET_REPORT control request or
-// received data on OUT endpoint ( Report ID = 0, Type = 0 )
 void tud_hid_set_report_cb(uint8_t instance, uint8_t report_id, hid_report_type_t report_type, uint8_t const* buffer, uint16_t bufsize)
 {
-    USB_LOG("HID SET_REPORT (id=%u type=%u size=%u)\n", report_id, report_type, bufsize);
+    USB_LOG("HID SET_REPORT (itf=%u id=%u type=%u size=%u)\n", instance, report_id, report_type, bufsize);
     (void) instance;
     (void) report_id;
     (void) report_type;

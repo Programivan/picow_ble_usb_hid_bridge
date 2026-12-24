@@ -1,0 +1,48 @@
+name: Build Pico 2 W Dual BLE-to-USB HID Bridge
+
+on:
+  push:
+    branches: [ main, dual-ble-hid ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            cmake \
+            ninja-build \
+            gcc-arm-none-eabi \
+            libnewlib-arm-none-eabi \
+            libstdc++-arm-none-eabi-newlib \
+            build-essential \
+            python3 \
+            pkg-config \
+            libusb-1.0-0-dev
+
+      - name: Checkout Pico SDK 2.2.0
+        run: |
+          git clone --depth 1 --branch 2.2.0 https://github.com/raspberrypi/pico-sdk.git "$GITHUB_WORKSPACE/pico-sdk"
+          git -C "$GITHUB_WORKSPACE/pico-sdk" submodule update --init --depth 1 lib/tinyusb lib/btstack lib/cyw43-driver lib/lwip lib/mbedtls
+
+      - name: Configure and build (pico2_w)
+        env:
+          PICO_SDK_PATH: ${{ github.workspace }}/pico-sdk
+        run: |
+          mkdir -p src/build
+          cd src/build
+          cmake -G Ninja -DPICO_BOARD=pico2_w -DCMAKE_BUILD_TYPE=Release ..
+          ninja
+
+      - name: Upload UF2 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pico2_w-dual-ble-usb-hid-bridge
+          path: src/build/picow_ble_usb_hid_bridge.uf2

@@ -26,17 +26,24 @@
 #endif
 
 // [Definitions]
-// Maximum size of the HID queue
-#define CMN_QUE_DATA_MAX_HID_RPT 32
+// Number of concurrent BLE HID devices / USB HID interfaces
+#define MAX_BLE_DEVICES 2
 
-// Maximum size of the HID report data
+// Maximum size of a cached BLE HID report descriptor per device
+#define MAX_HID_DESC_SIZE 2048
+
+// Maximum number of queued HID reports per slot
+#define CMN_QUE_DATA_MAX_HID_RPT 16
+
+// Maximum size of a single HID report payload
 #define CMN_HID_RPT_DATA_SIZE 512
 
 // [Enumerations]
-// Queue types
-typedef enum _E_CMN_QUE_KIND { 
-    CMN_QUE_KIND_HID_RPT = 0, // HID Report Queue
-    CMN_QUE_KIND_NUM          // Number of queue types
+// Queue types (one isolated queue per BLE/USB HID slot to avoid head-of-line blocking)
+typedef enum _E_CMN_QUE_KIND {
+    CMN_QUE_KIND_HID_RPT_0 = 0, // HID Report Queue for Slot 0
+    CMN_QUE_KIND_HID_RPT_1,     // HID Report Queue for Slot 1
+    CMN_QUE_KIND_NUM            // Number of queue types
 } E_CMN_QUE_KIND;
 
 #pragma pack(1)
@@ -52,6 +59,7 @@ typedef struct _ST_QUE {
 
 // HID Report structure
 typedef struct _ST_HID_RPT {
+    uint8_t slot;
     uint8_t report_id;
     uint8_t report[CMN_HID_RPT_DATA_SIZE];
     uint16_t report_len;
