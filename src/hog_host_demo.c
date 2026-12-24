@@ -524,6 +524,9 @@ static void packet_handler(uint8_t packet_type, uint16_t channel, uint8_t *packe
         {
             if (connecting_slot >= 0 || any_slot_handshaking() || !has_free_slot()) break;
 
+            uint8_t adv_event_type = gap_event_advertising_report_get_advertising_event_type(packet);
+            if (adv_event_type == 0x02 || adv_event_type == 0x03) break;
+
             bd_addr_t adv_addr;
             gap_event_advertising_report_get_address(packet, adv_addr);
             bd_addr_type_t raw_addr_type = gap_event_advertising_report_get_address_type(packet);
@@ -872,8 +875,10 @@ static void update_scanning(void)
     btstack_run_loop_set_timer_handler(&scan_connect_timer, &hog_scan_timeout);
     btstack_run_loop_add_timer(&scan_connect_timer);
 
-    // Passive scanning, 100% duty cycle when searching for missing device(s)
-    gap_set_scan_parameters(0, 48, 48);
+    // Active scanning (50% duty cycle) so peripherals that put HID UUID (0x1812)
+    // or their name in SCAN_RSP (e.g. Rapoo BT4.0 KB) are discovered without
+    // starving an already-connected BLE mouse on the other slot.
+    gap_set_scan_parameters(1, 96, 48);
     gap_start_scan();
     is_scanning = true;
 }
@@ -1011,18 +1016,50 @@ static bool adv_event_contains_hid_service(const uint8_t *packet)
     if (ad_data_contains_uuid16(ad_len, ad_data, ORG_BLUETOOTH_SERVICE_HUMAN_INTERFACE_DEVICE)) {
         return true;
     }
-    // Check Appearance AD structure (AD Type 0x19) for HID Categories (0x03C0 - 0x03CF)
-    for (int i = 0; i + 3 <= ad_len;) {
+
+    for (int i = 0; i + 2 <= ad_len;) {
         uint8_t len = ad_data[i];
         if (len == 0) break;
         if (i + 1 + len > ad_len) break;
         uint8_t type = ad_data[i + 1];
-        if (type == 0x19 && len >= 3) {
-            uint16_t appearance = (uint16_t)ad_data[i + 2] | ((uint16_t)ad_data[i + 3] << 8);
+        uint8_t field_len = (uint8_t)(len - 1);
+        const uint8_t *field = &ad_data[i + 2];
+
+        // Appearance AD structure (AD Type 0x19) for HID Categories (0x03C0 - 0x03CF)
+        if (type == 0x19 && field_len >= 2) {
+            uint16_t appearance = (uint16_t)field[0] | ((uint16_t)field[1] << 8);
             if (appearance >= 0x03C0 && appearance <= 0x03CF) {
                 return true;
             }
         }
+
+        // 16-bit Service Solicitation UUID list (AD Type 0x14)
+        if (type == 0x14 && field_len >= 2) {
+            for (int j = 0; j + 2 <= field_len; j += 2) {
+                uint16_t uuid16 = (uint16_t)field[j] | ((uint16_t)field[j + 1] << 8);
+                if (uuid16 == ORG_BLUETOOTH_SERVICE_HUMAN_INTERFACE_DEVICE) {
+                    return true;
+                }
+            }
+        }
+
+        // Complete / Shortened Local Name fallback (e.g. "RAPOO BT4.0 KB")
+        if ((type == 0x08 || type == 0x09) && field_len >= 5) {
+            static const char needle[] = "rapoo";
+            for (int j = 0; j + 5 <= field_len; j++) {
+                bool match = true;
+                for (int k = 0; k < 5; k++) {
+                    char c = (char)field[j + k];
+                    if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+                    if (c != needle[k]) {
+                        match = false;
+                        break;
+                    }
+                }
+                if (match) return true;
+            }
+        }
+
         i += 1 + len;
     }
     return false;
