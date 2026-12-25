@@ -26,6 +26,7 @@
 #include "bsp/board_api.h"
 #include "tusb.h"
 #include "Common.h"
+#include "lcd_st7789.h"
 
 //--------------------------------------------------------------------+
 // MACROS
@@ -72,6 +73,7 @@ int main(void)
 
     stdio_init_all();
     CMN_Init();
+    lcd_ui_init();
 
     SYS_LOG("Dual BLE to USB HID bridge starting (%d slots)\n", MAX_BLE_DEVICES);
 
@@ -143,6 +145,7 @@ void usb_dev_main(void)
         tud_task();
         hid_task();
         cdc_log_task();
+        lcd_ui_task(tud_mounted());
     }
 }
 

@@ -54,12 +54,15 @@ add_executable(picow_ble_usb_hid_bridge
     hog_host_demo.c
     bt_example_common.c
     Common.c
-    )  
+    lcd_st7789.c
+    )
 target_link_libraries(picow_ble_usb_hid_bridge
     pico_stdlib
     pico_multicore
     pico_flash # flash_safe_execute_core_init(), used in main()
     hardware_sync
+    hardware_spi
+    hardware_pwm
     pico_unique_id
     tinyusb_device
     tinyusb_board

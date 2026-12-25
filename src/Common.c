@@ -13,6 +13,11 @@ static uint16_t f_log_head = 0;
 static uint16_t f_log_tail = 0;
 static bool     f_cmn_ready = false;
 
+static char     f_lcd_lines[CMN_LCD_LOG_LINES][CMN_LCD_LOG_COLS + 1];
+static uint8_t  f_lcd_line_write = 0;
+static uint8_t  f_lcd_line_count = 0;
+static uint32_t f_lcd_log_seq = 0;
+
 // Enqueues data into the specified queue
 bool CMN_Enqueue(ULONG iQue, PVOID pData)
 {
@@ -187,6 +192,26 @@ void CMN_LogPrintf(const char *fmt, ...)
         f_log_buf[f_log_tail] = (uint8_t)line[i];
         f_log_tail = next;
     }
+
+    // Store compact copy for LCD log view (split on '\n', drop '\r')
+    char *dst = f_lcd_lines[f_lcd_line_write];
+    int col = 0;
+    for (int i = 0; i < n; i++) {
+        char c = line[i];
+        if (c == '\r') continue;
+        if (c == '\n') break;
+        if (col < CMN_LCD_LOG_COLS) {
+            dst[col++] = (c >= 32 && c <= 126) ? c : '.';
+        }
+    }
+    dst[col] = '\0';
+    if (col > 0) {
+        f_lcd_line_write = (uint8_t)((f_lcd_line_write + 1) % CMN_LCD_LOG_LINES);
+        if (f_lcd_line_count < CMN_LCD_LOG_LINES) {
+            f_lcd_line_count++;
+        }
+        f_lcd_log_seq++;
+    }
     CMN_ExitSpinLock();
 }
 
@@ -202,4 +227,38 @@ uint16_t CMN_LogReadChunk(uint8_t *dst, uint16_t max_len)
     }
     CMN_ExitSpinLock();
     return count;
+}
+
+uint32_t CMN_LogGetSeq(void)
+{
+    if (!f_cmn_ready) return 0;
+    CMN_EntrySpinLock();
+    uint32_t seq = f_lcd_log_seq;
+    CMN_ExitSpinLock();
+    return seq;
+}
+
+uint8_t CMN_LogCopyRecentLines(char out_lines[CMN_LCD_LOG_LINES][CMN_LCD_LOG_COLS + 1], uint8_t max_lines, uint8_t scroll_back)
+{
+    if (!f_cmn_ready || max_lines == 0) return 0;
+    if (max_lines > CMN_LCD_LOG_LINES) max_lines = CMN_LCD_LOG_LINES;
+
+    CMN_EntrySpinLock();
+    uint8_t total = f_lcd_line_count;
+    if (scroll_back >= total) {
+        scroll_back = (total > 0) ? (uint8_t)(total - 1) : 0;
+    }
+    uint8_t available = (uint8_t)(total - scroll_back);
+    uint8_t to_copy = (available < max_lines) ? available : max_lines;
+
+    // Oldest line to copy sits `to_copy + scroll_back` entries behind write pointer
+    int start = (int)f_lcd_line_write - (int)(to_copy + scroll_back);
+    while (start < 0) start += CMN_LCD_LOG_LINES;
+
+    for (uint8_t i = 0; i < to_copy; i++) {
+        uint8_t idx = (uint8_t)((start + i) % CMN_LCD_LOG_LINES);
+        memcpy(out_lines[i], f_lcd_lines[idx], CMN_LCD_LOG_COLS + 1);
+    }
+    CMN_ExitSpinLock();
+    return to_copy;
 }

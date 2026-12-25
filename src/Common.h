@@ -15,8 +15,14 @@
 // [Logging]
 // Both cores write into a spinlock-protected ring buffer; Core 0 drains it to
 // both UART0 and the USB CDC debug COM port (so logs work with zero extra wiring).
+// Recent lines are also mirrored for the Waveshare Pico-LCD-1.3 log view.
+#define CMN_LCD_LOG_LINES 24
+#define CMN_LCD_LOG_COLS  39
+
 void CMN_LogPrintf(const char *fmt, ...);
 uint16_t CMN_LogReadChunk(uint8_t *dst, uint16_t max_len);
+uint32_t CMN_LogGetSeq(void);
+uint8_t  CMN_LogCopyRecentLines(char out_lines[CMN_LCD_LOG_LINES][CMN_LCD_LOG_COLS + 1], uint8_t max_lines, uint8_t scroll_back);
 
 #define SYS_LOG(...) CMN_LogPrintf("[SYS] " __VA_ARGS__)
 #define BLE_LOG(...) CMN_LogPrintf("[BLE] " __VA_ARGS__)
@@ -68,6 +74,29 @@ typedef struct _ST_HID_RPT {
 } ST_HID_RPT;
 
 #pragma pack()
+
+// Thread-safe BLE status snapshot rendered on Pico-LCD-1.3
+typedef struct _ST_BLE_SLOT_INFO {
+    bool active;
+    uint8_t state; // matches slot_state_t (0=IDLE, 1=CONN, 2=ENC, 3=HIDS, 4=READY)
+    uint16_t con_handle;
+    uint16_t hids_cid;
+    uint16_t desc_len;
+    bool has_bond;
+    uint8_t addr_type;
+    uint8_t addr[6];
+    uint8_t bond_addr[6];
+} ST_BLE_SLOT_INFO;
+
+typedef struct _ST_BLE_STATUS_SNAP {
+    bool bt_ready;
+    bool scanning;
+    int8_t connecting_slot;
+    uint8_t ready_count;
+    uint32_t adv_total;
+    uint32_t adv_hid;
+    ST_BLE_SLOT_INFO slots[MAX_BLE_DEVICES];
+} ST_BLE_STATUS_SNAP;
 
 // [Function Prototypes]
 bool CMN_Enqueue(ULONG iQue, PVOID pData);

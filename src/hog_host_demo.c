@@ -151,6 +151,7 @@ static uint32_t dbg_adv_hid = 0;
 //--------------------------------------------------------------------+
 void ble_host_main(void);
 bool copy_ble_hid_report_descriptor(uint8_t slot, uint8_t *dst_buf, uint16_t dst_max, uint16_t *out_len);
+void ble_get_status_snapshot(ST_BLE_STATUS_SNAP *out_snap);
 
 int btstack_main(int argc, const char *argv[]);
 
@@ -227,6 +228,32 @@ bool copy_ble_hid_report_descriptor(uint8_t slot, uint8_t *dst_buf, uint16_t dst
     return ok;
 }
 
+void ble_get_status_snapshot(ST_BLE_STATUS_SNAP *out_snap)
+{
+    if (out_snap == NULL) return;
+
+    CMN_EntrySpinLock();
+    out_snap->bt_ready = btstack_working;
+    out_snap->scanning = is_scanning;
+    out_snap->connecting_slot = (int8_t)connecting_slot;
+    out_snap->ready_count = (uint8_t)count_ready_slots();
+    out_snap->adv_total = dbg_adv_total;
+    out_snap->adv_hid = dbg_adv_hid;
+    for (int i = 0; i < MAX_BLE_DEVICES; i++) {
+        ST_BLE_SLOT_INFO *dst = &out_snap->slots[i];
+        dst->active = slots[i].active;
+        dst->state = (uint8_t)slots[i].state;
+        dst->con_handle = slots[i].con_handle;
+        dst->hids_cid = slots[i].hids_cid;
+        dst->desc_len = slots[i].desc_len;
+        dst->has_bond = (bonded_devices[i].valid != 0);
+        dst->addr_type = slots[i].active ? (uint8_t)slots[i].target.addr_type : (uint8_t)bonded_devices[i].addr_type;
+        memcpy(dst->addr, slots[i].has_identity ? slots[i].identity.addr : slots[i].target.addr, 6);
+        memcpy(dst->bond_addr, bonded_devices[i].addr, 6);
+    }
+    CMN_ExitSpinLock();
+}
+
 //--------------------------------------------------------------------+
 // INITIALIZATION
 //--------------------------------------------------------------------+
@@ -240,10 +267,8 @@ int btstack_main(int argc, const char *argv[])
         memset(&bonded_devices[i], 0, sizeof(bonded_devices[i]));
     }
 
-    // Optional bond-reset pin (active low, internal pull-up)
-    gpio_init(BOND_RESET_GPIO);
-    gpio_set_dir(BOND_RESET_GPIO, GPIO_IN);
-    gpio_pull_up(BOND_RESET_GPIO);
+    // NOTE: GP15 is KEY_A on Waveshare Pico-LCD-1.3; bond reset is handled on
+    // Core 0 via holding KEY_Y (GP21) for ~1.2s (or sending 'c' over USB CDC).
 
     l2cap_init();
 
@@ -337,7 +362,7 @@ static void clear_bond_for_slot(int slot, bool delete_gap_bond)
 
 static void clear_all_bonds(void)
 {
-    BLE_LOG("Clearing ALL saved bonds (GP15 held) and disconnecting active slots...\n");
+    BLE_LOG("Clearing ALL saved bonds and disconnecting active slots...\n");
 
     for (int i = 0; i < MAX_BLE_DEVICES; i++) {
         if (bonded_devices[i].valid) {
@@ -575,7 +600,7 @@ static void packet_handler(uint8_t packet_type, uint16_t channel, uint8_t *packe
                     uint32_t now = btstack_run_loop_get_time_ms();
                     if (now - last_full_log_ms > 2000) {
                         last_full_log_ms = now;
-                        BLE_LOG("HID adv %s (type=%u evt=%u) ignored: all free slots are bonded (send 'c' or hold GP15 to clear)\n",
+                        BLE_LOG("HID adv %s (type=%u evt=%u) ignored: all free slots are bonded (send 'c' or hold Y to clear)\n",
                                 bd_addr_to_str(adv_addr), adv_addr_type, adv_event_type);
                     }
                 }
@@ -1201,8 +1226,6 @@ static void led_timer_handler(btstack_timer_source_t *ts)
 {
     static bool led_state = false;
     static uint8_t tick_count = 0;
-    static uint8_t btn_hold_ticks = 0;
-    static bool btn_fired = false;
 
     if (g_ble_cmd_clear_bonds) {
         g_ble_cmd_clear_bonds = false;
@@ -1211,17 +1234,6 @@ static void led_timer_handler(btstack_timer_source_t *ts)
     if (g_ble_cmd_status) {
         g_ble_cmd_status = false;
         print_ble_status();
-    }
-
-    // Poll optional GP15 bond-reset button (active LOW)
-    if (!gpio_get(BOND_RESET_GPIO)) {
-        if (!btn_fired && ++btn_hold_ticks >= BOND_RESET_HOLD_TICKS) {
-            btn_fired = true;
-            clear_all_bonds();
-        }
-    } else {
-        btn_hold_ticks = 0;
-        btn_fired = false;
     }
 
     int ready = count_ready_slots();
